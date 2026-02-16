@@ -779,6 +779,17 @@ export class WsBridge {
   }
 
   private handleAssistantMessage(session: Session, msg: CLIAssistantMessage) {
+    // If this message contains tool_result blocks, the corresponding tools already
+    // executed. Cancel any stale pending permissions for those tool_use_ids
+    // (safety net for hook-resolved permissions).
+    if (session.pendingPermissions.size > 0 && msg.message.content?.length) {
+      for (const block of msg.message.content) {
+        if (block.type === "tool_result") {
+          this.cancelPermissionsByToolUseId(session, block.tool_use_id);
+        }
+      }
+    }
+
     const browserMsg: BrowserIncomingMessage = {
       type: "assistant",
       message: msg.message,
@@ -791,6 +802,18 @@ export class WsBridge {
   }
 
   private handleResultMessage(session: Session, msg: CLIResultMessage) {
+    // Safety net: clear any remaining stale permissions when a turn completes.
+    // By the time a result arrives, all tool permissions for this turn have been resolved.
+    if (session.pendingPermissions.size > 0) {
+      for (const [reqId] of session.pendingPermissions) {
+        this.broadcastToBrowsers(session, { type: "permission_cancelled", request_id: reqId });
+      }
+      console.log(
+        `[ws-bridge] Cleared ${session.pendingPermissions.size} stale permission(s) on result for session ${session.id}`,
+      );
+      session.pendingPermissions.clear();
+    }
+
     // Update session cost/turns
     session.state.total_cost_usd = msg.total_cost_usd;
     session.state.num_turns = msg.num_turns;
@@ -874,7 +897,38 @@ export class WsBridge {
     }
   }
 
+  /**
+   * Cancel any pending permission requests that match the given tool_use_id.
+   * Used to auto-dismiss stale permission banners when we detect the tool is
+   * already executing (e.g. resolved by a PreToolUse hook).
+   */
+  private cancelPermissionsByToolUseId(session: Session, toolUseId: string): void {
+    let cancelled = false;
+    for (const [requestId, perm] of session.pendingPermissions) {
+      if (perm.tool_use_id === toolUseId) {
+        session.pendingPermissions.delete(requestId);
+        this.broadcastToBrowsers(session, {
+          type: "permission_cancelled",
+          request_id: requestId,
+        });
+        console.log(
+          `[ws-bridge] Auto-cancelled stale permission ${requestId} (tool_use_id=${toolUseId}) — tool already executing`,
+        );
+        cancelled = true;
+      }
+    }
+    if (cancelled) {
+      this.persistSession(session);
+    }
+  }
+
   private handleToolProgress(session: Session, msg: CLIToolProgressMessage) {
+    // If we have a pending permission for this tool_use_id, the tool is already
+    // executing (e.g. a PreToolUse hook auto-approved it). Cancel the stale permission.
+    if (session.pendingPermissions.size > 0) {
+      this.cancelPermissionsByToolUseId(session, msg.tool_use_id);
+    }
+
     this.broadcastToBrowsers(session, {
       type: "tool_progress",
       tool_use_id: msg.tool_use_id,

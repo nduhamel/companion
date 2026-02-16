@@ -2914,3 +2914,194 @@ describe("MCP control messages", () => {
     vi.useRealTimers();
   });
 });
+
+// ─── Auto-cancel stale permissions (hook-resolved) ────────────────────────────
+// When a PreToolUse hook auto-approves a permission inside the CLI, the CLI
+// continues execution without sending a control_response back. These tests
+// verify that the server detects stale permissions via tool_progress,
+// assistant tool_result blocks, and result messages.
+
+describe("Auto-cancel stale permissions (hook-resolved)", () => {
+  let cli: ReturnType<typeof makeCliSocket>;
+  let browser: ReturnType<typeof makeBrowserSocket>;
+
+  beforeEach(() => {
+    cli = makeCliSocket("s1");
+    browser = makeBrowserSocket("s1");
+    bridge.handleCLIOpen(cli, "s1");
+    bridge.handleBrowserOpen(browser, "s1");
+    browser.send.mockClear();
+  });
+
+  /** Helper: create a pending permission request */
+  function createPendingPermission(requestId: string, toolUseId: string, toolName = "Bash") {
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "control_request",
+      request_id: requestId,
+      request: {
+        subtype: "can_use_tool",
+        tool_name: toolName,
+        input: { command: "echo test" },
+        tool_use_id: toolUseId,
+      },
+    }));
+    browser.send.mockClear();
+  }
+
+  it("tool_progress for a pending permission's tool_use_id auto-cancels it", () => {
+    createPendingPermission("req-hook-1", "tu-hook-1");
+
+    const session = bridge.getSession("s1")!;
+    expect(session.pendingPermissions.size).toBe(1);
+
+    // Simulate hook auto-approval: tool starts executing, CLI sends tool_progress
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "tool_progress",
+      tool_use_id: "tu-hook-1",
+      tool_name: "Bash",
+      parent_tool_use_id: null,
+      elapsed_time_seconds: 0.5,
+      uuid: "uuid-prog",
+      session_id: "s1",
+    }));
+
+    // Permission should be auto-cancelled
+    expect(session.pendingPermissions.size).toBe(0);
+
+    // Browser should receive permission_cancelled
+    const calls = browser.send.mock.calls.map(([arg]: [string]) => JSON.parse(arg));
+    const cancelMsg = calls.find((c: any) => c.type === "permission_cancelled");
+    expect(cancelMsg).toBeDefined();
+    expect(cancelMsg.request_id).toBe("req-hook-1");
+
+    // tool_progress should still be broadcast
+    const progressMsg = calls.find((c: any) => c.type === "tool_progress");
+    expect(progressMsg).toBeDefined();
+    expect(progressMsg.tool_use_id).toBe("tu-hook-1");
+  });
+
+  it("assistant message with tool_result for a pending permission auto-cancels it", () => {
+    createPendingPermission("req-hook-2", "tu-hook-2", "Read");
+
+    const session = bridge.getSession("s1")!;
+    expect(session.pendingPermissions.size).toBe(1);
+
+    // Simulate: hook auto-approved, CLI sends assistant with tool_result
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "assistant",
+      message: {
+        id: "msg-1",
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-4-5-20250929",
+        content: [
+          { type: "tool_result", tool_use_id: "tu-hook-2", content: "file contents" },
+          { type: "text", text: "Done." },
+        ],
+        stop_reason: null,
+        usage: { input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+      parent_tool_use_id: null,
+      uuid: "uuid-ast",
+      session_id: "s1",
+    }));
+
+    // Permission should be auto-cancelled
+    expect(session.pendingPermissions.size).toBe(0);
+
+    const calls = browser.send.mock.calls.map(([arg]: [string]) => JSON.parse(arg));
+    const cancelMsg = calls.find((c: any) => c.type === "permission_cancelled");
+    expect(cancelMsg).toBeDefined();
+    expect(cancelMsg.request_id).toBe("req-hook-2");
+  });
+
+  it("tool_progress for a non-pending tool_use_id does not cancel anything", () => {
+    createPendingPermission("req-other", "tu-other");
+
+    const session = bridge.getSession("s1")!;
+    expect(session.pendingPermissions.size).toBe(1);
+
+    // tool_progress for a DIFFERENT tool_use_id
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "tool_progress",
+      tool_use_id: "tu-unrelated",
+      tool_name: "Read",
+      parent_tool_use_id: null,
+      elapsed_time_seconds: 1.0,
+      uuid: "uuid-unrelated",
+      session_id: "s1",
+    }));
+
+    // The pending permission should NOT be cancelled
+    expect(session.pendingPermissions.size).toBe(1);
+
+    const calls = browser.send.mock.calls.map(([arg]: [string]) => JSON.parse(arg));
+    const cancelMsg = calls.find((c: any) => c.type === "permission_cancelled");
+    expect(cancelMsg).toBeUndefined();
+  });
+
+  it("result message clears all remaining stale permissions", () => {
+    createPendingPermission("req-stale-1", "tu-stale-1");
+    createPendingPermission("req-stale-2", "tu-stale-2", "Read");
+
+    const session = bridge.getSession("s1")!;
+    expect(session.pendingPermissions.size).toBe(2);
+
+    // Simulate result message (end of turn)
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      duration_ms: 1000,
+      duration_api_ms: 800,
+      num_turns: 1,
+      total_cost_usd: 0.01,
+      stop_reason: "end_turn",
+      usage: { input_tokens: 500, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      uuid: "uuid-result",
+      session_id: "s1",
+    }));
+
+    // All permissions should be cleared
+    expect(session.pendingPermissions.size).toBe(0);
+
+    // Both permission_cancelled messages should be broadcast
+    const calls = browser.send.mock.calls.map(([arg]: [string]) => JSON.parse(arg));
+    const cancelMsgs = calls.filter((c: any) => c.type === "permission_cancelled");
+    expect(cancelMsgs).toHaveLength(2);
+    const cancelledIds = cancelMsgs.map((c: any) => c.request_id).sort();
+    expect(cancelledIds).toEqual(["req-stale-1", "req-stale-2"]);
+  });
+
+  it("browser permission_response before tool_progress: no double-cancel", () => {
+    createPendingPermission("req-race", "tu-race");
+
+    // Browser responds (user clicked allow)
+    bridge.handleBrowserMessage(browser, JSON.stringify({
+      type: "permission_response",
+      request_id: "req-race",
+      behavior: "allow",
+      updated_input: { command: "echo test" },
+    }));
+
+    const session = bridge.getSession("s1")!;
+    expect(session.pendingPermissions.size).toBe(0);
+    browser.send.mockClear();
+
+    // tool_progress arrives (tool already executing)
+    bridge.handleCLIMessage(cli, JSON.stringify({
+      type: "tool_progress",
+      tool_use_id: "tu-race",
+      tool_name: "Bash",
+      parent_tool_use_id: null,
+      elapsed_time_seconds: 0.1,
+      uuid: "uuid-race",
+      session_id: "s1",
+    }));
+
+    // No permission_cancelled should be sent (already removed by browser response)
+    const calls = browser.send.mock.calls.map(([arg]: [string]) => JSON.parse(arg));
+    const cancelMsg = calls.find((c: any) => c.type === "permission_cancelled");
+    expect(cancelMsg).toBeUndefined();
+  });
+});
